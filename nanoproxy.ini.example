@@ -44,6 +44,7 @@ server=192.168.1.64:7897
 timeout_ms=10000
 dns_via_proxy=1
 bypass_lan=1
+transparent_sni=1
 
 [upstream]
 server=1.1.1.1

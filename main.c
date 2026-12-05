@@ -379,6 +379,26 @@ log_printf(const char *fmt, ...) {
 }
 
 static void
+log_debug(const char *fmt, ...) {
+  char buf[1024];
+  va_list ap;
+  int written;
+
+  if(!g_debug_enabled) {
+    return;
+  }
+
+  va_start(ap, fmt);
+  written = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+
+  if(written < 0) {
+    return;
+  }
+  log_emit_direct(buf, 1);
+}
+
+static void
 log_errno(const char *what) {
   log_printf("[nanoproxy] %s: %s\n", what, strerror(errno));
 }
@@ -2003,10 +2023,10 @@ dns_worker_thread(void *arg) {
                     response_len, ttl);
     (void)sendto(job->server_fd, response, response_len, 0,
                  (const struct sockaddr *)&job->client_addr, job->client_len);
-    log_printf("[nanoproxy] DNS-OK %s (%s) -> %s via=%s (%lldms)\n",
-               job->question.qname, dns_type_to_string(job->question.qtype),
-               ip_str[0] ? ip_str : "nodata/other", via,
-               (long long)(now_ms() - start_ms));
+    log_debug("[nanoproxy] DNS-OK %s (%s) -> %s via=%s (%lldms)\n",
+              job->question.qname, dns_type_to_string(job->question.qtype),
+              ip_str[0] ? ip_str : "nodata/other", via,
+              (long long)(now_ms() - start_ms));
   } else {
     log_printf("[nanoproxy] DNS-FAIL %s (%s) (%lldms)\n", job->question.qname,
                dns_type_to_string(job->question.qtype),
@@ -2064,8 +2084,8 @@ handle_dns_packet(const app_config_t *cfg, int server_fd,
     const domain_rule_t *exc = find_matching_exception(cfg, question.qname);
     if(exc != NULL) {
       is_exception = true;
-      log_printf("[nanoproxy] DNS-EXCEPT %s (%s) matched='%s'\n",
-                 question.qname, dns_type_to_string(question.qtype), exc->mask);
+      log_debug("[nanoproxy] DNS-EXCEPT %s (%s) matched='%s'\n",
+                question.qname, dns_type_to_string(question.qtype), exc->mask);
     } else {
       const override_rule_t *rule = find_matching_override(cfg, question.qname);
       if(rule != NULL) {
@@ -2081,9 +2101,9 @@ handle_dns_packet(const app_config_t *cfg, int server_fd,
         if(rc == 0) {
           (void)sendto(server_fd, response, response_len, 0, client_addr,
                        client_len);
-          log_printf("[nanoproxy] DNS-OVERRIDE %s (%s) -> %s mask='%s'\n",
-                     question.qname, dns_type_to_string(question.qtype),
-                     rule->text, rule->mask);
+          log_debug("[nanoproxy] DNS-OVERRIDE %s (%s) -> %s mask='%s'\n",
+                    question.qname, dns_type_to_string(question.qtype),
+                    rule->text, rule->mask);
         }
         return;
       }
@@ -2115,10 +2135,10 @@ handle_dns_packet(const app_config_t *cfg, int server_fd,
       if(rc == 0) {
         (void)sendto(server_fd, response, response_len, 0, client_addr,
                      client_len);
-        log_printf("[nanoproxy] DNS-SNI %s (%s) -> %s\n", question.qname,
-                   dns_type_to_string(question.qtype),
-                   (question.qtype == 1 || question.qtype == 255) ? "127.0.0.1"
-                                                                  : "nodata");
+        log_debug("[nanoproxy] DNS-SNI %s (%s) -> %s\n", question.qname,
+                  dns_type_to_string(question.qtype),
+                  (question.qtype == 1 || question.qtype == 255) ? "127.0.0.1"
+                                                                 : "nodata");
       }
       return;
     }
@@ -2131,9 +2151,9 @@ handle_dns_packet(const app_config_t *cfg, int server_fd,
     (void)dns_extract_first_a_and_ttl(response, response_len, ip_str,
                                       sizeof(ip_str));
     (void)sendto(server_fd, response, response_len, 0, client_addr, client_len);
-    log_printf("[nanoproxy] DNS-CACHE %s (%s) -> %s\n", question.qname,
-               dns_type_to_string(question.qtype),
-               ip_str[0] ? ip_str : "nodata/other");
+    log_debug("[nanoproxy] DNS-CACHE %s (%s) -> %s\n", question.qname,
+              dns_type_to_string(question.qtype),
+              ip_str[0] ? ip_str : "nodata/other");
     return;
   }
 
@@ -2543,25 +2563,26 @@ proxy_worker_thread(void *arg) {
   {
     const domain_rule_t *exc = find_matching_exception(cfg, norm_host);
     if(exc != NULL) {
-      log_printf("[nanoproxy] PROXY-EXCEPT %s %s:%u matched='%s'\n", method,
-                 norm_host, port, exc->mask);
+      log_debug("[nanoproxy] PROXY-EXCEPT %s %s:%u matched='%s'\n", method,
+                norm_host, port, exc->mask);
     } else {
       const override_rule_t *rule = find_matching_override(cfg, norm_host);
       if(rule != NULL) {
         if(rule->addr.s_addr == 0) {
-          log_printf("[nanoproxy] PROXY-BLOCK %s %s:%u mask='%s'\n", method,
-                     norm_host, port, rule->mask);
+          log_debug("[nanoproxy] PROXY-BLOCK %s %s:%u mask='%s'\n", method,
+                    norm_host, port, rule->mask);
           send_http_error(client_fd, "403 Forbidden");
           goto cleanup;
         }
         snprintf(direct_ip, sizeof(direct_ip), "%s", rule->text);
-        log_printf("[nanoproxy] PROXY-OVERRIDE %s %s:%u -> %s\n", method,
-                   norm_host, port, direct_ip);
+        log_debug("[nanoproxy] PROXY-OVERRIDE %s %s:%u -> %s\n", method,
+                  norm_host, port, direct_ip);
       }
     }
   }
 
   /* 2. Decide DIRECT vs UPSTREAM PROXY */
+  const char *route_via = "direct";
   if(direct_ip[0] != '\0') {
     use_upstream_proxy = false;
   } else if((cfg->bypass_lan && is_private_or_loopback_host(norm_host)) ||
@@ -2575,7 +2596,6 @@ proxy_worker_thread(void *arg) {
 
   /* 3. Establish upstream connection */
   if(use_upstream_proxy) {
-    const char *used_proxy = "";
     for(size_t i = 0; i < cfg->proxy_upstream_count; ++i) {
       const proxy_upstream_t *pu = &cfg->proxy_upstreams[i];
       int fd = connect_tcp_ipv4_timeout(pu->addr, pu->port,
@@ -2592,7 +2612,7 @@ proxy_worker_thread(void *arg) {
         }
       }
       upstream_fd = fd;
-      used_proxy = pu->text;
+      route_via = pu->text;
       break;
     }
 
@@ -2602,9 +2622,6 @@ proxy_worker_thread(void *arg) {
       send_http_error(client_fd, "502 Bad Gateway");
       goto cleanup;
     }
-
-    log_printf("[nanoproxy] PROXY-UPSTREAM %s %s:%u via=%s\n", method,
-               norm_host, port, used_proxy);
 
     if(is_connect) {
       static const char k_ok[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -2629,8 +2646,6 @@ proxy_worker_thread(void *arg) {
       send_http_error(client_fd, "502 Bad Gateway");
       goto cleanup;
     }
-
-    log_printf("[nanoproxy] PROXY-DIRECT %s %s:%u\n", method, dial_host, port);
 
     if(is_connect) {
       static const char k_ok[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -2672,9 +2687,9 @@ proxy_worker_thread(void *arg) {
     rx += rrx;
   }
 
-  log_printf("[nanoproxy] PROXY-DONE %s %s:%u tx=%llu rx=%llu (%lldms)\n",
-             method, norm_host, port, (unsigned long long)tx,
-             (unsigned long long)rx, (long long)(now_ms() - start_ms));
+  log_debug("[nanoproxy] PROXY %s %s:%u via=%s tx=%llu rx=%llu (%lldms)\n",
+            method, norm_host, port, route_via, (unsigned long long)tx,
+            (unsigned long long)rx, (long long)(now_ms() - start_ms));
 
 cleanup:
   if(upstream_fd >= 0) {
@@ -2808,7 +2823,7 @@ transparent_worker_thread(void *arg) {
       }
     }
     if(tls_extract_sni(init_buf, init_len, host, sizeof(host)) != 0) {
-      log_printf("[nanoproxy] %s-NO-SNI (len=%zu)\n", tag, init_len);
+      log_debug("[nanoproxy] %s-NO-SNI (len=%zu)\n", tag, init_len);
       goto cleanup;
     }
   } else {
@@ -2832,8 +2847,8 @@ transparent_worker_thread(void *arg) {
   if(find_matching_exception(cfg, norm_host) == NULL) {
     const override_rule_t *rule = find_matching_override(cfg, norm_host);
     if(rule != NULL && rule->addr.s_addr == 0) {
-      log_printf("[nanoproxy] %s-BLOCK %s:%u mask='%s'\n", tag, norm_host,
-                 target_port, rule->mask);
+      log_debug("[nanoproxy] %s-BLOCK %s:%u mask='%s'\n", tag, norm_host,
+                target_port, rule->mask);
       if(!is_tls) {
         send_http_error(client_fd, "403 Forbidden");
       }
@@ -2842,34 +2857,29 @@ transparent_worker_thread(void *arg) {
   }
 
   /* Tunnel through upstream Clash HTTP proxy via CONNECT <host>:<port> */
-  {
-    const char *used_proxy = "";
-    for(size_t i = 0; i < cfg->proxy_upstream_count; ++i) {
-      const proxy_upstream_t *pu = &cfg->proxy_upstreams[i];
-      int fd = connect_tcp_ipv4_timeout(pu->addr, pu->port,
-                                        cfg->proxy_timeout_ms);
-      if(fd < 0) {
-        continue;
-      }
-      if(http_connect_tunnel(fd, host, target_port, cfg->proxy_timeout_ms,
-                             upstream_extra, sizeof(upstream_extra),
-                             &upstream_extra_len) != 0) {
-        close(fd);
-        continue;
-      }
-      upstream_fd = fd;
-      used_proxy = pu->text;
-      break;
+  const char *used_proxy = "";
+  for(size_t i = 0; i < cfg->proxy_upstream_count; ++i) {
+    const proxy_upstream_t *pu = &cfg->proxy_upstreams[i];
+    int fd = connect_tcp_ipv4_timeout(pu->addr, pu->port,
+                                      cfg->proxy_timeout_ms);
+    if(fd < 0) {
+      continue;
     }
-
-    if(upstream_fd < 0) {
-      log_printf("[nanoproxy] %s-FAIL %s:%u (all upstream proxies failed)\n",
-                 tag, norm_host, target_port);
-      goto cleanup;
+    if(http_connect_tunnel(fd, host, target_port, cfg->proxy_timeout_ms,
+                           upstream_extra, sizeof(upstream_extra),
+                           &upstream_extra_len) != 0) {
+      close(fd);
+      continue;
     }
+    upstream_fd = fd;
+    used_proxy = pu->text;
+    break;
+  }
 
-    log_printf("[nanoproxy] %s-UPSTREAM %s:%u via=%s\n", tag, norm_host,
-               target_port, used_proxy);
+  if(upstream_fd < 0) {
+    log_printf("[nanoproxy] %s-FAIL %s:%u (all upstream proxies failed)\n",
+               tag, norm_host, target_port);
+    goto cleanup;
   }
 
   /* Replay initial ClientHello / HTTP request bytes verbatim */
@@ -2893,9 +2903,9 @@ transparent_worker_thread(void *arg) {
     rx += rrx;
   }
 
-  log_printf("[nanoproxy] %s-DONE %s:%u tx=%llu rx=%llu (%lldms)\n", tag,
-             norm_host, target_port, (unsigned long long)tx,
-             (unsigned long long)rx, (long long)(now_ms() - start_ms));
+  log_debug("[nanoproxy] %s %s:%u via=%s tx=%llu rx=%llu (%lldms)\n", tag,
+            norm_host, target_port, used_proxy, (unsigned long long)tx,
+            (unsigned long long)rx, (long long)(now_ms() - start_ms));
 
 cleanup:
   if(upstream_fd >= 0) {
@@ -2981,10 +2991,13 @@ init_listener(server_listener_t *l, int family, int socktype, const char *name,
 }
 
 static void
-invalidate_listener(server_listener_t *l) {
+invalidate_listener(server_listener_t *l, size_t idx) {
   if(l->fd >= 0) {
     close(l->fd);
     l->fd = -1;
+  }
+  if(idx == LISTENER_SNI_IPV4) {
+    g_sni_active = 0;
   }
   l->retry_at_ms = now_ms() + LISTENER_RETRY_MS;
 }
@@ -3275,7 +3288,7 @@ main(int argc, char **argv) {
       if(pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
         log_printf("[nanoproxy] listener %s error 0x%x, reopening\n",
                    listeners[li].name, pfds[i].revents);
-        invalidate_listener(&listeners[li]);
+        invalidate_listener(&listeners[li], li);
         continue;
       }
       if((pfds[i].revents & POLLIN) == 0) {
@@ -3304,7 +3317,7 @@ main(int argc, char **argv) {
 
   log_printf("[nanoproxy] shutting down\n");
   for(size_t i = 0; i < LISTENER_COUNT; ++i) {
-    invalidate_listener(&listeners[i]);
+    invalidate_listener(&listeners[i], i);
   }
   net_fini();
   logger_fini();
