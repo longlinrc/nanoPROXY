@@ -1,0 +1,75 @@
+# nanoPROXY configuration
+#
+# [general]
+# log=<path>
+# debug=0|1
+# quiet=0|1
+# bind=<IPv4>          (127.0.0.1 for local PS5 only, 0.0.0.0 for all interfaces)
+# bind6=<IPv6>|off
+# dns_port=53
+# proxy_port=8877
+# proxy_enabled=1|0
+#
+# [proxy]
+# server=<IPv4:PORT>   (upstream HTTP/HTTPS proxy, e.g. Clash 192.168.1.64:7897)
+# timeout_ms=10000
+# dns_via_proxy=1|0    (resolve DNS over TCP via upstream HTTP proxy CONNECT <dns>:53)
+# bypass_lan=1|0       (connect directly for loopback and RFC1918 private LAN addresses)
+#
+# [upstream]
+# server=<IPv4>        (DNS servers used via proxy TCP tunnel and as UDP fallback)
+# timeout_ms=2500
+#
+# [bypass]
+# One hostname or wildcard mask per line; these connect DIRECT instead of upstream proxy
+#
+# [overrides]
+# <dns-mask>=<IPv4>    (0.0.0.0 blocks both DNS and HTTP/HTTPS proxy with 403 Forbidden)
+#
+# [exceptions]
+# One hostname or mask per line; STRICTLY HIGHER PRIORITY than [overrides]
+
+[general]
+log=/data/nanoproxy/nanoproxy.log
+debug=0
+quiet=0
+bind=127.0.0.1
+bind6=off
+dns_port=53
+proxy_port=8877
+proxy_enabled=1
+
+[proxy]
+server=192.168.1.64:7897
+timeout_ms=10000
+dns_via_proxy=1
+bypass_lan=1
+
+[upstream]
+server=1.1.1.1
+server=8.8.8.8
+server=223.5.5.5
+timeout_ms=2500
+
+[bypass]
+localhost
+*.local
+*.lan
+
+[overrides]
+*.playstation.com=0.0.0.0
+*.playstation.com.*=0.0.0.0
+playstation.com=0.0.0.0
+*.playstation.net=0.0.0.0
+*.playstation.net.*=0.0.0.0
+*.psndl.net=0.0.0.0
+playstation.net=0.0.0.0
+psndl.net=0.0.0.0
+
+[exceptions]
+feature.api.playstation.com
+*.stun.playstation.net
+stun.*.playstation.net
+ena.net.playstation.net
+post.net.playstation.net
+gst.prod.dl.playstation.net
