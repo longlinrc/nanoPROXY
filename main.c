@@ -1168,7 +1168,7 @@ find_pid(const char *name) {
       break;
     }
     ptr += ki_structsize;
-    if(!strcmp(name, ki_tdname) && ki_pid != mypid) {
+    if(!strcasecmp(name, ki_tdname) && ki_pid != mypid) {
       pid = ki_pid;
     }
   }
@@ -1180,15 +1180,29 @@ static int
 terminate_existing_instances(const char *name) {
   pid_t pid;
   while((pid = find_pid(name)) > 0) {
-    log_printf("[nanoproxy] terminating previous instance pid=%d name=%s\n",
+    log_printf("[nanoproxy] terminating conflicting instance pid=%d name=%s\n",
                pid, name);
     if(kill(pid, SIGKILL) != 0) {
-      log_errno("kill(previous instance)");
+      log_errno("kill(conflicting instance)");
       return -1;
     }
     sleep(1);
   }
   return 0;
+}
+
+static void
+terminate_all_conflicting_daemons(void) {
+  static const char *const k_names[] = {
+      PAYLOAD_EXEC_NAME,
+      "nanodns.elf",
+      "nanodns-ps4.elf",
+      "nanodns",
+      "nanoproxy",
+  };
+  for(size_t i = 0; i < sizeof(k_names) / sizeof(k_names[0]); ++i) {
+    (void)terminate_existing_instances(k_names[i]);
+  }
 }
 #endif
 
@@ -2676,8 +2690,13 @@ open_dns_v4(const app_config_t *cfg) {
   sin.sin_port = htons(cfg->dns_port);
   sin.sin_addr = cfg->bind_addr;
   if(bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
-    log_printf("[nanoproxy] bind DNS %s:%u failed: %s\n", cfg->bind_text,
-               cfg->dns_port, strerror(errno));
+    static int64_t last_err_ms = 0;
+    int64_t now = now_ms();
+    if(last_err_ms == 0 || now - last_err_ms >= 30000) {
+      log_printf("[nanoproxy] bind DNS %s:%u failed: %s\n", cfg->bind_text,
+                 cfg->dns_port, strerror(errno));
+      last_err_ms = now;
+    }
     close(fd);
     return -1;
   }
@@ -2806,10 +2825,6 @@ main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
 
-#if defined(PLATFORM_PS5)
-  (void)terminate_existing_instances(PAYLOAD_EXEC_NAME);
-#endif
-
 #if !defined(PLATFORM_HOST)
   (void)ensure_runtime_dir_exists(DATA_DIR);
   (void)ensure_default_config_exists(CONFIG_PATH);
@@ -2827,6 +2842,10 @@ main(int argc, char **argv) {
   log_printf("============================================================\n");
   log_printf("%s v%s (Build %s)\n", APP_NAME, APP_VERSION, APP_BUILD_ID);
   log_printf("============================================================\n");
+
+#if defined(PLATFORM_PS5)
+  terminate_all_conflicting_daemons();
+#endif
 
   for(size_t i = 0; i < cfg.warning_count; ++i) {
     log_printf("%s", cfg.warnings[i].text);
