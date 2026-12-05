@@ -2,7 +2,7 @@ PS5_HOST ?= ps5
 PS5_PORT ?= 9021
 PS5_PAYLOAD_SDK ?= /Users/charlesren/.gemini/antigravity/scratch/ps5-payload-sdk
 
-VERSION ?= 2.0.1
+VERSION ?= 2.1.0
 GIT_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
 BUILD_DATE := $(shell date +%Y%m%d_%H%M%S)
 BUILD_ID := $(GIT_REV)-$(BUILD_DATE)
