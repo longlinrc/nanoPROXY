@@ -44,7 +44,7 @@
 #endif
 
 #ifndef NANOPROXY_VERSION
-#define NANOPROXY_VERSION "2.0.0"
+#define NANOPROXY_VERSION "0.0.2"
 #endif
 
 #ifndef NANOPROXY_BUILD_ID
@@ -56,6 +56,8 @@
 #define APP_BUILD_ID NANOPROXY_BUILD_ID
 #define DATA_DIR "/data/nanoproxy"
 #define CONFIG_PATH DATA_DIR "/nanoproxy.ini"
+#define LEGACY_LOCAL_NANODNS_CONFIG_PATH DATA_DIR "/nanodns.ini"
+#define LEGACY_NANODNS_CONFIG_PATH "/data/nanodns/nanodns.ini"
 #define DEFAULT_LOG_PATH DATA_DIR "/nanoproxy.log"
 #define LEGACY_PID_PATH DATA_DIR "/nanoproxy.pid"
 
@@ -240,10 +242,12 @@ static FILE *g_log_file = NULL;
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_dns_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_worker_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_worker_cond = PTHREAD_COND_INITIALIZER;
 
 static dns_cache_entry_t g_dns_cache[DNS_CACHE_SIZE];
 static int g_active_dns_workers = 0;
 static int g_active_proxy_workers = 0;
+static int64_t g_proxy_cooldown_until_ms = 0;
 
 #if !defined(PLATFORM_HOST)
 static const char *k_default_config =
@@ -259,10 +263,13 @@ static const char *k_default_config =
     "proxy_enabled=1\n"
     "\n"
     "[proxy]\n"
-    "server=192.168.1.64:7897\n"
+    "# Uncomment and set your LAN proxy (e.g. Clash) to enable proxy & SNI forwarding;\n"
+    "# leave commented out for pure nanoDNS mode.\n"
+    "# server=192.168.1.64:7897\n"
     "timeout_ms=10000\n"
     "dns_via_proxy=1\n"
     "bypass_lan=1\n"
+    "transparent_sni=1\n"
     "\n"
     "[upstream]\n"
     "server=1.1.1.1\n"
@@ -514,94 +521,110 @@ config_value_is_disabled(const char *value) {
 }
 
 static int
-domain_mask_match(const char *mask, const char *domain) {
-  while(*mask != '\0') {
-    if(*mask == '*') {
-      do {
-        ++mask;
-      } while(*mask == '*');
+match_char_class(const char *mask, char ch, const char **next_mask) {
+  bool negate = false;
+  bool matched = false;
+  const char *p = mask + 1;
 
+  if(*p == '!' || *p == '^') {
+    negate = true;
+    ++p;
+  }
+  if(*p == ']') {
+    matched = (ch == ']');
+    ++p;
+  }
+  while(*p != '\0' && *p != ']') {
+    unsigned char start;
+    unsigned char end;
+    if(*p == '\\' && p[1] != '\0') {
+      start = (unsigned char)p[1];
+      p += 2;
+    } else {
+      start = (unsigned char)*p++;
+    }
+    end = start;
+    if(*p == '-' && p[1] != '\0' && p[1] != ']') {
+      ++p;
+      if(*p == '\\' && p[1] != '\0') {
+        end = (unsigned char)p[1];
+        p += 2;
+      } else {
+        end = (unsigned char)*p++;
+      }
+    }
+    if((unsigned char)ch >= start && (unsigned char)ch <= end) {
+      matched = true;
+    }
+  }
+  if(*p != ']') {
+    return -1;
+  }
+  *next_mask = p + 1;
+  return (negate ? !matched : matched) ? 1 : 0;
+}
+
+static int
+domain_mask_match(const char *mask, const char *domain) {
+  const char *star_mask = NULL;
+  const char *star_domain = NULL;
+
+  while(*domain != '\0') {
+    if(*mask == '*') {
+      while(*mask == '*') {
+        ++mask;
+      }
       if(*mask == '\0') {
         return 1;
       }
-      while(*domain != '\0') {
-        if(domain_mask_match(mask, domain)) {
-          return 1;
-        }
-        ++domain;
-      }
-      return 0;
+      star_mask = mask;
+      star_domain = domain;
+      continue;
     }
 
-    if(*domain == '\0') {
-      return 0;
-    }
     if(*mask == '?') {
       ++mask;
       ++domain;
       continue;
     }
-    if(*mask == '[') {
-      bool negate = false;
-      bool matched = false;
-      const char *p = mask + 1;
 
-      if(*p == '!' || *p == '^') {
-        negate = true;
-        ++p;
+    if(*mask == '[') {
+      const char *next_mask = NULL;
+      int cm = match_char_class(mask, *domain, &next_mask);
+      if(cm == 1) {
+        mask = next_mask;
+        ++domain;
+        continue;
       }
-      if(*p == ']') {
-        matched = (*domain == ']');
-        ++p;
-      }
-      while(*p != '\0' && *p != ']') {
-        unsigned char start;
-        unsigned char end;
-        if(*p == '\\' && p[1] != '\0') {
-          start = (unsigned char)p[1];
-          p += 2;
-        } else {
-          start = (unsigned char)*p++;
-        }
-        end = start;
-        if(*p == '-' && p[1] != '\0' && p[1] != ']') {
-          ++p;
-          if(*p == '\\' && p[1] != '\0') {
-            end = (unsigned char)p[1];
-            p += 2;
-          } else {
-            end = (unsigned char)*p++;
-          }
-        }
-        if((unsigned char)*domain >= start && (unsigned char)*domain <= end) {
-          matched = true;
-        }
-      }
-      if(*p != ']') {
-        if(*mask != *domain) {
-          return 0;
-        }
+      if(cm == -1 && *mask == *domain) {
         ++mask;
         ++domain;
         continue;
       }
-      if(negate ? matched : !matched) {
-        return 0;
+    } else {
+      const char *m = mask;
+      if(*m == '\\' && m[1] != '\0') {
+        ++m;
       }
-      mask = p + 1;
-      ++domain;
+      if(*m == *domain) {
+        mask = m + 1;
+        ++domain;
+        continue;
+      }
+    }
+
+    if(star_mask != NULL) {
+      mask = star_mask;
+      domain = ++star_domain;
       continue;
     }
-    if(*mask == '\\' && mask[1] != '\0') {
-      ++mask;
-    }
-    if(*mask != *domain) {
-      return 0;
-    }
-    ++mask;
-    ++domain;
+    return 0;
   }
-  return *domain == '\0';
+
+  while(*mask == '*') {
+    ++mask;
+  }
+  return *mask == '\0';
 }
 
 /* ============================================================================
@@ -951,18 +974,20 @@ load_config(const char *path, app_config_t *cfg) {
   size_t line_no = 0;
   bool replace_upstreams = false;
   bool replace_proxy_dns = false;
+  bool saw_overrides_section = false;
+  bool saw_exceptions_section = false;
 
   config_set_defaults(cfg);
   config_apply_builtin_upstreams(cfg);
   config_apply_builtin_proxy_dns(cfg);
+  config_apply_builtin_overrides(cfg);
+  config_apply_builtin_exceptions(cfg);
 
   fp = fopen(path, "r");
   if(fp == NULL) {
     return -1;
   }
 
-  cfg->rule_count = 0;
-  cfg->exception_count = 0;
   cfg->bypass_count = 0;
 
   while(fgets(line, sizeof(line), fp) != NULL) {
@@ -970,6 +995,13 @@ load_config(const char *path, app_config_t *cfg) {
     char *eq;
     char *key;
     char *value;
+    size_t raw_len = strlen(line);
+
+    if(raw_len == sizeof(line) - 1 && line[raw_len - 1] != '\n') {
+      int ch;
+      while((ch = fgetc(fp)) != EOF && ch != '\n') {
+      }
+    }
 
     ++line_no;
     s = trim(line);
@@ -994,8 +1026,16 @@ load_config(const char *path, app_config_t *cfg) {
         section = SECTION_BYPASS;
       } else if(!strcasecmp(s, "override") || !strcasecmp(s, "overrides")) {
         section = SECTION_OVERRIDES;
+        if(!saw_overrides_section) {
+          cfg->rule_count = 0;
+          saw_overrides_section = true;
+        }
       } else if(!strcasecmp(s, "exception") || !strcasecmp(s, "exceptions")) {
         section = SECTION_EXCEPTIONS;
+        if(!saw_exceptions_section) {
+          cfg->exception_count = 0;
+          saw_exceptions_section = true;
+        }
       } else {
         section = SECTION_NONE;
       }
@@ -1196,30 +1236,44 @@ find_pid(const char *name) {
   pid_t mypid = getpid();
   pid_t pid = -1;
   size_t buf_size = 0;
-  uint8_t *buf;
+  uint8_t *buf = NULL;
 
-  if(sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0) {
-    return -1;
+  for(int attempt = 0; attempt < 3; ++attempt) {
+    if(sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) {
+      return -1;
+    }
+    buf_size += 4096;
+    buf = malloc(buf_size);
+    if(buf == NULL) {
+      return -1;
+    }
+    if(sysctl(mib, 4, buf, &buf_size, NULL, 0) == 0) {
+      break;
+    }
+    free(buf);
+    buf = NULL;
+    if(errno != ENOMEM) {
+      return -1;
+    }
   }
-  buf = malloc(buf_size);
   if(buf == NULL) {
     return -1;
   }
-  if(sysctl(mib, 4, buf, &buf_size, NULL, 0) != 0) {
-    free(buf);
-    return -1;
-  }
-  for(uint8_t *ptr = buf; ptr < (buf + buf_size);) {
+  for(uint8_t *ptr = buf; ptr + sizeof(int) <= buf + buf_size;) {
     int ki_structsize = *(int *)ptr;
-    pid_t ki_pid = *(pid_t *)&ptr[KI_PID_OFFSET];
-    char *ki_tdname = (char *)&ptr[KI_TDNAME_OFFSET];
-    if(ki_structsize <= 0) {
+    if(ki_structsize <= 0 || ptr + ki_structsize > buf + buf_size) {
       break;
     }
-    ptr += ki_structsize;
-    if(!strcasecmp(name, ki_tdname) && ki_pid != mypid) {
-      pid = ki_pid;
+    if(ki_structsize >= KI_TDNAME_OFFSET + 1) {
+      pid_t ki_pid = *(pid_t *)&ptr[KI_PID_OFFSET];
+      const char *ki_tdname = (const char *)&ptr[KI_TDNAME_OFFSET];
+      size_t max_name = (size_t)(ki_structsize - KI_TDNAME_OFFSET);
+      if(strnlen(ki_tdname, max_name) < max_name &&
+         !strcasecmp(name, ki_tdname) && ki_pid != mypid) {
+        pid = ki_pid;
+      }
     }
+    ptr += ki_structsize;
   }
   free(buf);
   return pid;
@@ -1350,6 +1404,26 @@ set_tcp_nodelay(int fd) {
 }
 
 static int
+poll_retry(struct pollfd *fds, nfds_t nfds, int timeout_ms) {
+  int64_t deadline = timeout_ms >= 0 ? (now_ms() + timeout_ms) : -1;
+  for(;;) {
+    int rem = timeout_ms;
+    if(deadline >= 0) {
+      int64_t left = deadline - now_ms();
+      if(left <= 0) {
+        return 0;
+      }
+      rem = (int)left;
+    }
+    int rc = poll(fds, nfds, rem);
+    if(rc < 0 && errno == EINTR) {
+      continue;
+    }
+    return rc;
+  }
+}
+
+static int
 connect_tcp_ipv4_timeout(struct in_addr addr, uint16_t port, int timeout_ms) {
   struct sockaddr_in sin;
   int fd;
@@ -1385,7 +1459,7 @@ connect_tcp_ipv4_timeout(struct in_addr addr, uint16_t port, int timeout_ms) {
     pfd.fd = fd;
     pfd.events = POLLOUT;
     pfd.revents = 0;
-    rc = poll(&pfd, 1, timeout_ms);
+    rc = poll_retry(&pfd, 1, timeout_ms);
     if(rc <= 0) {
       close(fd);
       return -1;
@@ -1417,7 +1491,7 @@ send_all_timeout(int fd, const uint8_t *buf, size_t len, int timeout_ms) {
     pfd.fd = fd;
     pfd.events = POLLOUT;
     pfd.revents = 0;
-    if(poll(&pfd, 1, (int)rem) <= 0) {
+    if(poll_retry(&pfd, 1, (int)rem) <= 0) {
       return -1;
     }
 
@@ -1452,7 +1526,7 @@ recv_exact_timeout(int fd, uint8_t *buf, size_t len, int timeout_ms) {
     pfd.fd = fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    if(poll(&pfd, 1, (int)rem) <= 0) {
+    if(poll_retry(&pfd, 1, (int)rem) <= 0) {
       return -1;
     }
 
@@ -1482,6 +1556,7 @@ recv_http_headers(int fd, uint8_t *buf, size_t cap, int timeout_ms,
   while(total + 1 < cap) {
     int64_t rem = deadline - now_ms();
     struct pollfd pfd;
+    size_t scan_start;
     ssize_t n;
 
     if(rem <= 0) {
@@ -1490,7 +1565,7 @@ recv_http_headers(int fd, uint8_t *buf, size_t cap, int timeout_ms,
     pfd.fd = fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    if(poll(&pfd, 1, (int)rem) <= 0) {
+    if(poll_retry(&pfd, 1, (int)rem) <= 0) {
       return -1;
     }
 
@@ -1504,10 +1579,11 @@ recv_http_headers(int fd, uint8_t *buf, size_t cap, int timeout_ms,
     if(n == 0) {
       return -1;
     }
+    scan_start = total > 3 ? total - 3 : 0;
     total += (size_t)n;
     buf[total] = '\0';
 
-    for(size_t i = 0; i + 3 < total; ++i) {
+    for(size_t i = scan_start; i + 3 < total; ++i) {
       if(buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
          buf[i + 3] == '\n') {
         *out_hdr_len = i + 4;
@@ -1883,6 +1959,11 @@ forward_dns_via_proxy(const app_config_t *cfg, const uint8_t *request,
     return -1;
   }
 
+  int64_t now = now_ms();
+  if(now < g_proxy_cooldown_until_ms) {
+    return -1;
+  }
+
   write_u16(framed, (uint16_t)request_len);
   memcpy(framed + 2, request, request_len);
 
@@ -1892,13 +1973,14 @@ forward_dns_via_proxy(const app_config_t *cfg, const uint8_t *request,
       const upstream_t *dns = &cfg->proxy_dns[d];
       uint8_t extra[512];
       size_t extra_len = 0;
+      size_t extra_off = 0;
       uint8_t len_hdr[2];
       uint16_t resp_len;
       int fd;
 
       fd = connect_tcp_ipv4_timeout(pu->addr, pu->port, timeout_ms);
       if(fd < 0) {
-        continue;
+        break;
       }
 
       if(http_connect_tunnel(fd, dns->text, 53, timeout_ms, extra,
@@ -1912,17 +1994,33 @@ forward_dns_via_proxy(const app_config_t *cfg, const uint8_t *request,
         continue;
       }
 
-      if(recv_exact_timeout(fd, len_hdr, 2, timeout_ms) != 0) {
-        close(fd);
+      for(size_t k = 0; k < 2; ++k) {
+        if(extra_off < extra_len) {
+          len_hdr[k] = extra[extra_off++];
+        } else if(recv_exact_timeout(fd, &len_hdr[k], 1, timeout_ms) != 0) {
+          close(fd);
+          fd = -1;
+          break;
+        }
+      }
+      if(fd < 0) {
         continue;
       }
+
       resp_len = read_u16(len_hdr);
       if(resp_len < 12 || resp_len > response_cap) {
         close(fd);
         continue;
       }
 
-      if(recv_exact_timeout(fd, response, resp_len, timeout_ms) != 0) {
+      size_t avail = extra_len - extra_off;
+      size_t copy_n = avail < resp_len ? avail : resp_len;
+      if(copy_n > 0) {
+        memcpy(response, extra + extra_off, copy_n);
+      }
+      if(copy_n < resp_len &&
+         recv_exact_timeout(fd, response + copy_n, resp_len - copy_n,
+                            timeout_ms) != 0) {
         close(fd);
         continue;
       }
@@ -1938,6 +2036,7 @@ forward_dns_via_proxy(const app_config_t *cfg, const uint8_t *request,
     }
   }
 
+  g_proxy_cooldown_until_ms = now_ms() + 15000;
   return -1;
 }
 
@@ -2004,7 +2103,8 @@ dns_worker_thread(void *arg) {
   int64_t start_ms = now_ms();
   int ok = -1;
 
-  if(job->cfg->dns_via_proxy && job->cfg->proxy_upstream_count > 0) {
+  if(job->cfg->proxy_enabled && job->cfg->dns_via_proxy &&
+     job->cfg->proxy_upstream_count > 0) {
     ok = forward_dns_via_proxy(job->cfg, job->request, job->request_len,
                                job->question.id, response, sizeof(response),
                                &response_len, via, sizeof(via));
@@ -2016,11 +2116,14 @@ dns_worker_thread(void *arg) {
   }
 
   if(ok == 0) {
-    uint32_t ttl =
-        dns_extract_first_a_and_ttl(response, response_len, ip_str,
-                                    sizeof(ip_str));
-    dns_cache_store(job->question.qname, job->question.qtype, response,
-                    response_len, ttl);
+    dns_question_t parsed_resp;
+    if(dns_parse_question(response, response_len, &parsed_resp) == 0) {
+      uint32_t ttl =
+          dns_extract_first_a_and_ttl(response, response_len, ip_str,
+                                      sizeof(ip_str));
+      dns_cache_store(job->question.qname, job->question.qtype, response,
+                      response_len, ttl);
+    }
     (void)sendto(job->server_fd, response, response_len, 0,
                  (const struct sockaddr *)&job->client_addr, job->client_len);
     log_debug("[nanoproxy] DNS-OK %s (%s) -> %s via=%s (%lldms)\n",
@@ -2041,6 +2144,7 @@ dns_worker_thread(void *arg) {
   free(job);
   pthread_mutex_lock(&g_worker_mutex);
   --g_active_dns_workers;
+  pthread_cond_broadcast(&g_worker_cond);
   pthread_mutex_unlock(&g_worker_mutex);
   return NULL;
 }
@@ -2114,9 +2218,18 @@ handle_dns_packet(const app_config_t *cfg, int server_fd,
       is_bypass = true;
     }
 
-    /* 1b. Transparent SNI hijack: return 127.0.0.1 so apps that ignore system
-     * HTTP proxy (Homebrew, direct TCP) connect to our local 443/80 SNI proxy */
-    if(!is_exception && !is_bypass && cfg->transparent_sni &&
+    /* 1b. Transparent SNI hijack: return 127.0.0.1 for local loopback clients
+     * so apps that ignore system HTTP proxy connect to our local 443/80 SNI proxy */
+    bool is_loopback_client = false;
+    if(client_addr->sa_family == AF_INET) {
+      const struct sockaddr_in *sin = (const struct sockaddr_in *)client_addr;
+      is_loopback_client = (ntohl(sin->sin_addr.s_addr) >> 24) == 127;
+    } else if(client_addr->sa_family == AF_INET6) {
+      const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)client_addr;
+      is_loopback_client = IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr);
+    }
+    if(is_loopback_client && !is_exception && !is_bypass &&
+       cfg->proxy_enabled && cfg->transparent_sni &&
        cfg->proxy_upstream_count > 0 && g_sni_active) {
       int rc;
       if(question.qtype == 1 || question.qtype == 255) {
@@ -2376,6 +2489,9 @@ relay_streams(int client_fd, int upstream_fd, uint64_t *tx_out,
 
     if(idx_c >= 0 && (pfds[idx_c].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
+      if(n < 0 && errno == EINTR) {
+        continue;
+      }
       if(n <= 0) {
         client_eof = true;
         (void)shutdown(upstream_fd, SHUT_WR);
@@ -2389,6 +2505,9 @@ relay_streams(int client_fd, int upstream_fd, uint64_t *tx_out,
 
     if(idx_u >= 0 && (pfds[idx_u].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = recv(upstream_fd, buf, sizeof(buf), 0);
+      if(n < 0 && errno == EINTR) {
+        continue;
+      }
       if(n <= 0) {
         upstream_eof = true;
         (void)shutdown(client_fd, SHUT_WR);
@@ -2433,8 +2552,14 @@ send_rewritten_http_request(int fd, const char *method, const char *target_line,
     return -1;
   }
 
-  pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "%s %s HTTP/1.1\r\n",
-                          method, target_line);
+  {
+    int wn = snprintf(out + pos, sizeof(out) - pos, "%s %s HTTP/1.1\r\n",
+                      method, target_line);
+    if(wn < 0 || (size_t)wn >= sizeof(out) - pos) {
+      return -1;
+    }
+    pos += (size_t)wn;
+  }
   p = first_crlf + 2;
 
   while(p < end) {
@@ -2455,13 +2580,15 @@ send_rewritten_http_request(int fd, const char *method, const char *target_line,
     p = line_end + 2;
   }
 
-  if(to_proxy) {
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos,
-                            "Connection: close\r\n"
-                            "Proxy-Connection: close\r\n\r\n");
-  } else {
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos,
-                            "Connection: close\r\n\r\n");
+  {
+    const char *tail = to_proxy ? "Connection: close\r\n"
+                                  "Proxy-Connection: close\r\n\r\n"
+                                : "Connection: close\r\n\r\n";
+    int wn = snprintf(out + pos, sizeof(out) - pos, "%s", tail);
+    if(wn < 0 || (size_t)wn >= sizeof(out) - pos) {
+      return -1;
+    }
+    pos += (size_t)wn;
   }
 
   return send_all_timeout(fd, (const uint8_t *)out, pos, timeout_ms);
@@ -2515,18 +2642,19 @@ proxy_worker_thread(void *arg) {
   } else {
     if(!strncasecmp(raw_target, "http://", 7)) {
       const char *hp = raw_target + 7;
-      const char *slash = strchr(hp, '/');
+      size_t hplen = strcspn(hp, "/?#");
+      const char *rest = hp + hplen;
       char hostport[MAX_DOMAIN_LEN + 16];
-      if(slash != NULL) {
-        size_t hplen = (size_t)(slash - hp);
-        if(hplen >= sizeof(hostport)) {
-          hplen = sizeof(hostport) - 1;
-        }
-        memcpy(hostport, hp, hplen);
-        hostport[hplen] = '\0';
-        snprintf(origin_path, sizeof(origin_path), "%s", slash);
+      if(hplen >= sizeof(hostport)) {
+        hplen = sizeof(hostport) - 1;
+      }
+      memcpy(hostport, hp, hplen);
+      hostport[hplen] = '\0';
+      if(*rest == '/') {
+        snprintf(origin_path, sizeof(origin_path), "%s", rest);
+      } else if(*rest == '?') {
+        snprintf(origin_path, sizeof(origin_path), "/%s", rest);
       } else {
-        snprintf(hostport, sizeof(hostport), "%s", hp);
         snprintf(origin_path, sizeof(origin_path), "/");
       }
       if(parse_host_port(hostport, host, sizeof(host), &port, 80) != 0) {
@@ -2844,41 +2972,63 @@ transparent_worker_thread(void *arg) {
   normalize_domain(host, norm_host, sizeof(norm_host));
 
   /* Strict rule priority: [exceptions] > [overrides] */
+  char direct_ip[INET_ADDRSTRLEN] = "";
+  bool use_upstream_proxy = true;
   if(find_matching_exception(cfg, norm_host) == NULL) {
     const override_rule_t *rule = find_matching_override(cfg, norm_host);
-    if(rule != NULL && rule->addr.s_addr == 0) {
-      log_debug("[nanoproxy] %s-BLOCK %s:%u mask='%s'\n", tag, norm_host,
-                target_port, rule->mask);
-      if(!is_tls) {
-        send_http_error(client_fd, "403 Forbidden");
+    if(rule != NULL) {
+      if(rule->addr.s_addr == 0) {
+        log_debug("[nanoproxy] %s-BLOCK %s:%u mask='%s'\n", tag, norm_host,
+                  target_port, rule->mask);
+        if(!is_tls) {
+          send_http_error(client_fd, "403 Forbidden");
+        }
+        goto cleanup;
       }
-      goto cleanup;
+      snprintf(direct_ip, sizeof(direct_ip), "%s", rule->text);
+      use_upstream_proxy = false;
     }
   }
 
-  /* Tunnel through upstream Clash HTTP proxy via CONNECT <host>:<port> */
-  const char *used_proxy = "";
-  for(size_t i = 0; i < cfg->proxy_upstream_count; ++i) {
-    const proxy_upstream_t *pu = &cfg->proxy_upstreams[i];
-    int fd = connect_tcp_ipv4_timeout(pu->addr, pu->port,
+  if(use_upstream_proxy &&
+     ((cfg->bypass_lan && is_private_or_loopback_host(norm_host)) ||
+      find_matching_bypass(cfg, norm_host) != NULL)) {
+    use_upstream_proxy = false;
+  }
+
+  /* Tunnel through upstream Clash HTTP proxy or connect direct on bypass/override */
+  const char *used_proxy = "direct";
+  if(use_upstream_proxy) {
+    for(size_t i = 0; i < cfg->proxy_upstream_count; ++i) {
+      const proxy_upstream_t *pu = &cfg->proxy_upstreams[i];
+      int fd = connect_tcp_ipv4_timeout(pu->addr, pu->port,
+                                        cfg->proxy_timeout_ms);
+      if(fd < 0) {
+        continue;
+      }
+      if(http_connect_tunnel(fd, host, target_port, cfg->proxy_timeout_ms,
+                             upstream_extra, sizeof(upstream_extra),
+                             &upstream_extra_len) != 0) {
+        close(fd);
+        continue;
+      }
+      upstream_fd = fd;
+      used_proxy = pu->text;
+      break;
+    }
+  } else {
+    const char *target_host = direct_ip[0] != '\0' ? direct_ip : host;
+    upstream_fd = connect_direct_host(target_host, target_port,
                                       cfg->proxy_timeout_ms);
-    if(fd < 0) {
-      continue;
+    if(upstream_fd >= 0 && direct_ip[0] != '\0') {
+      used_proxy = direct_ip;
     }
-    if(http_connect_tunnel(fd, host, target_port, cfg->proxy_timeout_ms,
-                           upstream_extra, sizeof(upstream_extra),
-                           &upstream_extra_len) != 0) {
-      close(fd);
-      continue;
-    }
-    upstream_fd = fd;
-    used_proxy = pu->text;
-    break;
   }
 
   if(upstream_fd < 0) {
-    log_printf("[nanoproxy] %s-FAIL %s:%u (all upstream proxies failed)\n",
-               tag, norm_host, target_port);
+    log_printf("[nanoproxy] %s-FAIL %s:%u (%s)\n", tag, norm_host, target_port,
+               use_upstream_proxy ? "all upstream proxies failed"
+                                  : "direct connect failed");
     goto cleanup;
   }
 
@@ -2916,6 +3066,7 @@ cleanup:
 
   pthread_mutex_lock(&g_worker_mutex);
   --g_active_proxy_workers;
+  pthread_cond_broadcast(&g_worker_cond);
   pthread_mutex_unlock(&g_worker_mutex);
   return NULL;
 }
@@ -2935,7 +3086,12 @@ handle_tcp_accept(const app_config_t *cfg, int listen_fd, bool is_transparent,
   if(g_active_proxy_workers >= MAX_PROXY_WORKERS) {
     pthread_mutex_unlock(&g_worker_mutex);
     if(!is_tls) {
-      send_http_error(cfd, "503 Service Unavailable");
+      static const char k_busy[] =
+          "HTTP/1.1 503 Service Unavailable\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n\r\n";
+      (void)send_all_timeout(cfd, (const uint8_t *)k_busy,
+                             sizeof(k_busy) - 1, 200);
     }
     close(cfd);
     return;
@@ -3097,15 +3253,17 @@ open_listener(const app_config_t *cfg, server_listener_t *l, size_t idx) {
   } else if(idx == LISTENER_DNS_IPV6) {
     fd = open_dns_v6(cfg);
   } else if(idx == LISTENER_PROXY_IPV4) {
-    if(cfg->proxy_enabled) {
+    if(cfg->proxy_enabled && cfg->proxy_upstream_count > 0) {
       fd = open_tcp_v4(cfg, cfg->proxy_port, "Proxy");
     }
   } else if(idx == LISTENER_SNI_IPV4) {
-    if(cfg->transparent_sni && cfg->proxy_upstream_count > 0) {
+    if(cfg->proxy_enabled && cfg->transparent_sni &&
+       cfg->proxy_upstream_count > 0) {
       fd = open_tcp_v4(cfg, cfg->sni_port, "SNI-443");
     }
   } else if(idx == LISTENER_HTTP_IPV4) {
-    if(cfg->transparent_sni && cfg->proxy_upstream_count > 0) {
+    if(cfg->proxy_enabled && cfg->transparent_sni &&
+       cfg->proxy_upstream_count > 0) {
       fd = open_tcp_v4(cfg, cfg->http_port, "HTTP-80");
     }
   }
@@ -3165,7 +3323,19 @@ main(int argc, char **argv) {
 
 #if !defined(PLATFORM_HOST)
   (void)ensure_runtime_dir_exists(DATA_DIR);
-  (void)ensure_default_config_exists(CONFIG_PATH);
+  {
+    struct stat st;
+    if(stat(CONFIG_PATH, &st) == 0) {
+      config_path = CONFIG_PATH;
+    } else if(stat(LEGACY_LOCAL_NANODNS_CONFIG_PATH, &st) == 0) {
+      config_path = LEGACY_LOCAL_NANODNS_CONFIG_PATH;
+    } else if(stat(LEGACY_NANODNS_CONFIG_PATH, &st) == 0) {
+      config_path = LEGACY_NANODNS_CONFIG_PATH;
+    } else {
+      (void)ensure_default_config_exists(CONFIG_PATH);
+      config_path = CONFIG_PATH;
+    }
+  }
 #endif
 
   if(load_config(config_path, &cfg) != 0) {
@@ -3205,16 +3375,19 @@ main(int argc, char **argv) {
                cfg.proxy_dns[i].text);
   }
 
+  bool proxy_active = cfg.proxy_enabled != 0 && cfg.proxy_upstream_count > 0;
+  bool sni_active = proxy_active && cfg.transparent_sni != 0;
+
   init_listener(&listeners[LISTENER_DNS_IPV4], AF_INET, SOCK_DGRAM, "DNS-IPv4",
                 true);
   init_listener(&listeners[LISTENER_DNS_IPV6], AF_INET6, SOCK_DGRAM, "DNS-IPv6",
                 cfg.bind6_enabled);
   init_listener(&listeners[LISTENER_PROXY_IPV4], AF_INET, SOCK_STREAM,
-                "Proxy-IPv4", cfg.proxy_enabled != 0);
+                "Proxy-IPv4", proxy_active);
   init_listener(&listeners[LISTENER_SNI_IPV4], AF_INET, SOCK_STREAM, "SNI-443",
-                cfg.transparent_sni != 0 && cfg.proxy_upstream_count > 0);
+                sni_active);
   init_listener(&listeners[LISTENER_HTTP_IPV4], AF_INET, SOCK_STREAM, "HTTP-80",
-                cfg.transparent_sni != 0 && cfg.proxy_upstream_count > 0);
+                sni_active);
 
   for(size_t i = 0; i < LISTENER_COUNT; ++i) {
     if(open_listener(&cfg, &listeners[i], i) == 0) {
@@ -3319,6 +3492,19 @@ main(int argc, char **argv) {
   for(size_t i = 0; i < LISTENER_COUNT; ++i) {
     invalidate_listener(&listeners[i], i);
   }
+  pthread_mutex_lock(&g_worker_mutex);
+  {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 3;
+    while(g_active_dns_workers > 0 || g_active_proxy_workers > 0) {
+      if(pthread_cond_timedwait(&g_worker_cond, &g_worker_mutex, &ts) ==
+         ETIMEDOUT) {
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_worker_mutex);
   net_fini();
   logger_fini();
   return 0;

@@ -7,12 +7,18 @@ else
     $(error PS4_PAYLOAD_SDK is undefined)
 endif
 
-ELF := nanodns-ps4.elf
+VERSION ?= 0.0.2
+GIT_REV := $(shell git rev-parse --short HEAD 2>/dev/null || echo nogit)
+BUILD_DATE := $(shell date +%Y%m%d_%H%M%S)
+BUILD_ID := $(GIT_REV)-$(BUILD_DATE)
+VERSION_FLAGS := -DNANOPROXY_VERSION=\"$(VERSION)\" -DNANOPROXY_BUILD_ID=\"$(BUILD_ID)\"
+
+ELF := nanoproxy-ps4.elf
 ELF_STRIP := $(firstword $(wildcard $(PS4_PAYLOAD_SDK)/bin/orbis-llvm-strip) \
 	$(wildcard $(PS4_PAYLOAD_SDK)/bin/orbis-strip))
 
-CFLAGS := -Wall -Wextra -Werror -O2 -std=c11 -DPLATFORM_PS4=1
-LDLIBS := -lSceNet
+CFLAGS := -Wall -Wextra -Werror -O2 -std=c11 -DPLATFORM_PS4=1 $(VERSION_FLAGS)
+LDLIBS := -lpthread -lSceNet
 
 all: $(ELF)
 
